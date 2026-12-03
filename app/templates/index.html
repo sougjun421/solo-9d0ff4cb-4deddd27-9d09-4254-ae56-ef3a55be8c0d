@@ -12,6 +12,8 @@
   header { background:#111827; color:#fff; padding:16px 24px; }
   header h1 { margin:0; font-size:19px; }
   header p { margin:6px 0 0; color:#9ca3af; font-size:13px; }
+  .sample-card { border-color:#bfdbfe; background:#f8fbff; }
+  .sample-card button { margin-top:6px; }
   main { max-width:1180px; margin:20px auto; padding:0 16px; }
   .card { background:#fff; border:1px solid var(--line); border-radius:10px;
           padding:16px 18px; margin-bottom:18px; }
@@ -47,9 +49,10 @@
 </head>
 <body>
 <header>
-  <h1>备份库密钥轮换演练台</h1>
-  <p>归档由 cryptography (Fernet: AES-128-CBC + HMAC) 加密后存入 SQLite；
-     轮换期间可随时下载，明文与轮换前逐字节一致。</p>
+  <h1>备份库密钥轮换演练台 · 分块加密版</h1>
+  <p>归档按 ≤ 1 MiB 明文分块、每块独立 Fernet（AES-128-CBC + HMAC）加密后存入 SQLite；
+     下载先流式核对整包 SHA-256（含最后一块），通过后才以固定小块缓冲发送，
+     慢下载期间后台轮换仍可完成，所得原包与轮换前逐字节一致。</p>
 </header>
 <main>
   <section class="card">
@@ -72,17 +75,29 @@
     <div class="okmsg" id="round-ok"></div>
   </section>
 
+  <section class="card sample-card" id="large-sample-card" hidden>
+    <h2>64 MiB 分块下载样例（sample-64mb.bin）</h2>
+    <p class="muted" style="margin:0 0 6px">
+      恰好 64 MiB 明文，按 1 MiB 边界切成 <b id="sample-chunks">64</b> 块，每块单独 Fernet 加密入库；
+      下载请求只保留常数个分块缓冲（当前块密文 + 当前块明文，各 ≤ 约 1.4 MiB / 1 MiB），
+      磁盘上无明文副本。可用 <code>curl --limit-rate 4M</code> 慢速下载并同时启动轮换观察一致性。
+    </p>
+    <a id="large-sample-link" href="#"><button class="primary" type="button">下载 64 MiB 样例</button></a>
+    <span id="large-sample-meta" class="muted small" style="margin-left:10px"></span>
+  </section>
+
   <section class="card">
     <h2>归档（共 <span id="arch-count">0</span> 份）</h2>
     <table><thead><tr>
       <th>归档</th><th>当前依赖密钥</th><th>本轮状态</th>
       <th>暂停</th><th>故障模拟</th>
-      <th>本轮改写正文密文字节</th><th>密文长度</th><th>操作</th>
+      <th>本轮改写正文密文字节</th><th>密文总量 / 分块</th><th>操作</th>
     </tr></thead>
     <tbody id="archives-body"></tbody></table>
     <p class="muted" style="margin-bottom:0">
-      「本轮改写密文字节」= 该包在当前轮次重封装后新密文的字节数；
-      页面顶部轮次卡片给出全轮累计值。
+      「本轮改写密文字节」= 该包在当前轮次中各新分块 Fernet 密文 token 长度之和
+      （与旧整包时代“新密文字节数”同口径）；轮次卡片给出全轮累计值。
+      「密文总量 / 分块」为该包全部块密文长度合计与块数；整包 SHA-256 核对通过后才开始下载。
     </p>
   </section>
 </main>
@@ -92,6 +107,15 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const STATUS_LABEL = {idle:"未参与",pending:"待切换",switched:"已切换",failed:"切换失败"};
+
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + " B";
+  const units = ["KiB","MiB","GiB"];
+  let v = n / 1024, u = 0;
+  while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+  return v.toFixed(v >= 100 ? 0 : 1) + " " + units[u];
+}
 
 function flash(error, ok) {
   $("round-error").textContent = error || "";
@@ -113,6 +137,19 @@ async function refresh() {
   renderKeys(state.keys);
   renderRound(state.active_round, state.archives);
   renderArchives(state.archives, state.active_round);
+  renderLargeSample(state.archives);
+}
+
+function renderLargeSample(archives) {
+  const card = $("large-sample-card");
+  const sample = archives.find(a => a.filename === "sample-64mb.bin");
+  if (!sample) { card.hidden = true; return; }
+  card.hidden = false;
+  $("large-sample-link").href = `/archives/${encodeURIComponent(sample.id)}/download`;
+  $("sample-chunks").textContent = sample.chunk_count || "?";
+  $("large-sample-meta").textContent =
+    `明文 ${fmtBytes(sample.plaintext_len)} · ${sample.chunk_count} 块 · ` +
+    `密文总量 ${fmtBytes(sample.ciphertext_len)} · 当前密钥 ${sample.key_id}`;
 }
 
 function renderKeys(keys) {
@@ -163,7 +200,8 @@ function renderArchives(archives, round) {
     const canPause = a.status !== "switched";
     return `
     <tr>
-      <td><b>${esc(a.filename)}</b><br>
+      <td><b>${esc(a.filename)}</b>${a.filename === "sample-64mb.bin"
+            ? ' <span class="badge b-active">64 MiB 样例</span>' : ""}<br>
           <span class="muted small"><code>${esc(a.id)}</code></span></td>
       <td><code>${esc(a.key_id)}</code></td>
       <td><span class="badge b-${esc(a.status)}">${STATUS_LABEL[a.status] || a.status}</span>
@@ -172,7 +210,8 @@ function renderArchives(archives, round) {
       <td>${a.paused ? "⏸ 已暂停" : "否"}</td>
       <td>${a.fail_simulation ? "⚠ 开启" : "关闭"}</td>
       <td>${a.bytes_rewritten ? a.bytes_rewritten.toLocaleString() : "—"}</td>
-      <td class="muted">${a.ciphertext_len.toLocaleString()}</td>
+      <td class="muted">${fmtBytes(a.ciphertext_len)}
+          <br><span class="small">${a.chunk_count} 块 · 单块明文 ≤ ${fmtBytes(a.chunk_plain_max || 1048576)}</span></td>
       <td class="row-actions">
         <a href="/archives/${esc(a.id)}/download"><button>下载原包</button></a>
         <button ${canPause ? "" : "disabled"}

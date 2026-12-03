@@ -6,10 +6,15 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      # SQLite 数据库（含密文与演示密钥材料）持久化到宿主机
+      # SQLite 数据库（含分块密文与演示密钥材料）持久化到宿主机
+      # 旧版整包密文卷首次启动会自动迁移为分块存储，原编号/内容/轮换记录保留
       - ./data:/data
     environment:
       ARCHIVE_DB_PATH: /data/archive.db
       ROTATION_TICK_SECONDS: "0.8"
       SEED_SAMPLES: "5"
+      # 网页内置 64 MiB 样例（64 个 1 MiB 明文块）；分块明文硬上限 1 MiB
+      SEED_LARGE_SAMPLE: "1"
+      LARGE_SAMPLE_BYTES: "67108864"
+      CHUNK_PLAIN_MAX_BYTES: "1048576"
     restart: unless-stopped
