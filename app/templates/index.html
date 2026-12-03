@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>备份库密钥轮换演练台</title>
+<style>
+  :root { --line:#d9dee7; --bg:#f5f7fa; --accent:#2563eb; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system,"Segoe UI","PingFang SC",
+         "Microsoft YaHei",sans-serif; background:var(--bg); color:#1f2937; }
+  header { background:#111827; color:#fff; padding:16px 24px; }
+  header h1 { margin:0; font-size:19px; }
+  header p { margin:6px 0 0; color:#9ca3af; font-size:13px; }
+  main { max-width:1180px; margin:20px auto; padding:0 16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px;
+          padding:16px 18px; margin-bottom:18px; }
+  .card h2 { margin:0 0 12px; font-size:15px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line);
+           vertical-align:middle; }
+  th { color:#6b7280; font-weight:600; background:#f9fafb; }
+  code { background:#f3f4f6; padding:1px 5px; border-radius:4px; font-size:12px; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px;
+           font-size:12px; font-weight:600; }
+  .b-idle     { background:#e5e7eb; color:#374151; }
+  .b-pending  { background:#fef3c7; color:#92400e; }
+  .b-switched { background:#d1fae5; color:#065f46; }
+  .b-failed   { background:#fee2e2; color:#991b1b; }
+  .b-active   { background:#dbeafe; color:#1e40af; }
+  .b-retired  { background:#f3f4f6; color:#6b7280; text-decoration:line-through; }
+  button { border:1px solid var(--line); background:#fff; border-radius:7px;
+           padding:5px 10px; font-size:12.5px; cursor:pointer; margin-right:6px; }
+  button:hover { border-color:var(--accent); color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent);
+                   color:#fff; font-weight:600; }
+  button.danger { color:#b91c1c; border-color:#fecaca; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .muted { color:#6b7280; font-size:12.5px; }
+  .error { color:#b91c1c; font-size:12.5px; min-height:16px; margin-top:8px; }
+  .okmsg { color:#047857; font-size:12.5px; min-height:16px; margin-top:8px; }
+  .round-box { display:flex; gap:24px; flex-wrap:wrap; font-size:13px; }
+  .round-box b { font-size:16px; }
+  .row-actions { white-space:nowrap; }
+  .small { font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>备份库密钥轮换演练台</h1>
+  <p>归档由 cryptography (Fernet: AES-128-CBC + HMAC) 加密后存入 SQLite；
+     轮换期间可随时下载，明文与轮换前逐字节一致。</p>
+</header>
+<main>
+  <section class="card">
+    <h2>密钥</h2>
+    <table><thead><tr>
+      <th>密钥 ID</th><th>名称</th><th>状态</th>
+      <th>依赖该密钥的归档数</th><th>停用时间</th><th>操作</th>
+    </tr></thead>
+    <tbody id="keys-body"></tbody></table>
+  </section>
+
+  <section class="card">
+    <h2>轮换轮次</h2>
+    <div id="round-info" class="round-box muted">无进行中的轮次</div>
+    <div style="margin-top:12px">
+      <button class="primary" id="btn-start">启动新一轮轮换</button>
+      <button id="btn-retry">重试失败包（只处理未换的包）</button>
+    </div>
+    <div class="error" id="round-error"></div>
+    <div class="okmsg" id="round-ok"></div>
+  </section>
+
+  <section class="card">
+    <h2>归档（共 <span id="arch-count">0</span> 份）</h2>
+    <table><thead><tr>
+      <th>归档</th><th>当前依赖密钥</th><th>本轮状态</th>
+      <th>暂停</th><th>故障模拟</th>
+      <th>本轮改写正文密文字节</th><th>密文长度</th><th>操作</th>
+    </tr></thead>
+    <tbody id="archives-body"></tbody></table>
+    <p class="muted" style="margin-bottom:0">
+      「本轮改写密文字节」= 该包在当前轮次重封装后新密文的字节数；
+      页面顶部轮次卡片给出全轮累计值。
+    </p>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const STATUS_LABEL = {idle:"未参与",pending:"待切换",switched:"已切换",failed:"切换失败"};
+
+function flash(error, ok) {
+  $("round-error").textContent = error || "";
+  $("round-ok").textContent = ok || "";
+}
+
+async function post(url, body) {
+  const opts = { method: "POST", headers: {} };
+  if (body) { opts.headers["Content-Type"] = "application/json";
+              opts.body = JSON.stringify(body); }
+  const resp = await fetch(url, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+  return data;
+}
+
+async function refresh() {
+  const state = await (await fetch("/api/state")).json();
+  renderKeys(state.keys);
+  renderRound(state.active_round, state.archives);
+  renderArchives(state.archives, state.active_round);
+}
+
+function renderKeys(keys) {
+  $("keys-body").innerHTML = keys.map(k => `
+    <tr>
+      <td><code>${esc(k.key_id)}</code></td>
+      <td>${esc(k.label)}</td>
+      <td><span class="badge ${k.active ? "b-active" : "b-retired"}">
+          ${k.active ? "启用中" : "已停用"}</span></td>
+      <td>${k.dependent_archives}</td>
+      <td class="small muted">${esc(k.retired_at || "—")}</td>
+      <td>${k.active
+        ? `<button class="danger" onclick="retire('${esc(k.key_id)}')">停用密钥</button>`
+        : '<span class="muted">—</span>'}</td>
+    </tr>`).join("");
+}
+
+function renderRound(round, archives) {
+  const info = $("round-info");
+  if (!round) {
+    info.innerHTML = '<span class="muted">无进行中的轮次。点击下方按钮启动。</span>';
+  } else {
+    const nPending = archives.filter(a => a.status === "pending").length;
+    const nFailed  = archives.filter(a => a.status === "failed").length;
+    const nPaused  = archives.filter(a => a.paused).length;
+    info.innerHTML = `
+      <div>轮次 #<b>${round.id}</b></div>
+      <div>旧密钥 <code>${esc(round.old_key_id)}</code> →
+           新密钥 <code>${esc(round.new_key_id)}</code></div>
+      <div>状态 <b>${round.state === "active" ? "进行中" : "已完成"}</b></div>
+      <div>待切换 <b>${nPending}</b></div>
+      <div>已切换 <b>${round.switched_count}</b></div>
+      <div>失败 <b style="color:#b91c1c">${nFailed}</b></div>
+      <div>暂停 <b>${nPaused}</b></div>
+      <div>本轮累计改写正文密文字节 <b>${round.bytes_rewritten}</b></div>
+      <div class="muted">开始 ${esc(round.started_at)}</div>`;
+  }
+  $("btn-start").disabled = !!round;
+  $("btn-retry").disabled = !round;
+}
+
+function renderArchives(archives, round) {
+  $("arch-count").textContent = archives.length;
+  $("archives-body").innerHTML = archives.map(a => {
+    const inRound = !!round && a.key_id !== round.new_key_id
+                    && (a.status === "pending" || a.status === "failed"
+                        || a.paused);
+    const canPause = a.status !== "switched";
+    return `
+    <tr>
+      <td><b>${esc(a.filename)}</b><br>
+          <span class="muted small"><code>${esc(a.id)}</code></span></td>
+      <td><code>${esc(a.key_id)}</code></td>
+      <td><span class="badge b-${esc(a.status)}">${STATUS_LABEL[a.status] || a.status}</span>
+          ${a.last_error ? `<div class="small" style="color:#b91c1c">${esc(a.last_error)}</div>` : ""}
+      </td>
+      <td>${a.paused ? "⏸ 已暂停" : "否"}</td>
+      <td>${a.fail_simulation ? "⚠ 开启" : "关闭"}</td>
+      <td>${a.bytes_rewritten ? a.bytes_rewritten.toLocaleString() : "—"}</td>
+      <td class="muted">${a.ciphertext_len.toLocaleString()}</td>
+      <td class="row-actions">
+        <a href="/archives/${esc(a.id)}/download"><button>下载原包</button></a>
+        <button ${canPause ? "" : "disabled"}
+          onclick="togglePause('${esc(a.id)}', ${a.paused ? 0 : 1})">
+          ${a.paused ? "解除暂停" : "暂停轮换"}</button>
+        <button ${canPause ? "" : "disabled"}
+          onclick="toggleFail('${esc(a.id)}', ${a.fail_simulation ? 0 : 1})">
+          ${a.fail_simulation ? "取消故障模拟" : "模拟切换失败"}</button>
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+window.retire = async (keyId) => {
+  flash("", "");
+  try {
+    const r = await post(`/api/keys/${keyId}/retire`);
+    flash("", `密钥已停用；停用前已验证 ${r.verified_archives} 个归档可脱离它解密。`);
+  } catch (e) { flash(e.message); }
+  refresh();
+};
+window.togglePause = async (id, paused) => {
+  flash("", "");
+  try { await post(`/api/archives/${id}/pause`, {paused: !!paused}); }
+  catch (e) { flash(e.message); }
+  refresh();
+};
+window.toggleFail = async (id, enabled) => {
+  flash("", "");
+  try { await post(`/api/archives/${id}/fail`, {enabled: !!enabled}); }
+  catch (e) { flash(e.message); }
+  refresh();
+};
+
+$("btn-start").onclick = async () => {
+  flash("", "");
+  try { const r = await post("/api/rotation/start");
+        flash("", `轮换已启动：${r.old_key_id} → ${r.new_key_id}`);
+  } catch (e) { flash(e.message); }
+  refresh();
+};
+$("btn-retry").onclick = async () => {
+  flash("", "");
+  try { const r = await post("/api/rotation/retry");
+        flash("", `已把 ${r.requeued} 个失败包重新排队。`);
+  } catch (e) { flash(e.message); }
+  refresh();
+};
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

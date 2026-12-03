@@ -1,0 +1,15 @@
+services:
+  key-rotation-demo:
+    build: .
+    image: key-rotation-demo:latest
+    container_name: key-rotation-demo
+    ports:
+      - "8000:8000"
+    volumes:
+      # SQLite 数据库（含密文与演示密钥材料）持久化到宿主机
+      - ./data:/data
+    environment:
+      ARCHIVE_DB_PATH: /data/archive.db
+      ROTATION_TICK_SECONDS: "0.8"
+      SEED_SAMPLES: "5"
+    restart: unless-stopped
